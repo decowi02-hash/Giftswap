@@ -6,19 +6,21 @@ from telebot import types
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 if not TOKEN:
-    raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN")
+    raise RuntimeError("Telegram token is missing")
 
 bot = telebot.TeleBot(TOKEN)
 
 @bot.message_handler(commands=["start"])
 def start(message):
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    keyboard = types.ReplyKeyboardMarkup(
+        resize_keyboard=True
+    )
     keyboard.row("🎁 Добавить подарок", "🔍 Найти подарки")
     keyboard.row("👤 Мой профиль")
 
     bot.send_message(
         message.chat.id,
-        "Привет! Добро пожаловать в GiftSwap 🎁",
+        "Добро пожаловать в GiftSwap! 🎁",
         reply_markup=keyboard
     )
 
@@ -26,14 +28,7 @@ def start(message):
 def profile(message):
     bot.send_message(
         message.chat.id,
-        f"Ваш Telegram ID: {message.from_user.id}"
-    )
-
-@bot.message_handler(func=lambda message: True)
-def other(message):
-    bot.send_message(
-        message.chat.id,
-        "Выберите действие в меню 🎁"
+        "Ваш ID: " + str(message.from_user.id)
     )
 
 print("GiftSwap запущен!")
