@@ -623,35 +623,23 @@ def manager_action(call):
     updated = get_deal(deal_id)
 
     bot.answer_callback_query(call.id, "Статус обновлён.")
-
     if new_status == "Сделка завершена":
-    for uid, partner in [
-        (deal["user_a"], deal["user_b"]),
-        (deal["user_b"], deal["user_a"])
-    ]:
-        bot.send_message(
-            uid,
-            f"🏁 Сделка №{deal_id} завершена!\n\n"
-            f"⭐ Оцени второго участника: {user_name(partner)}\n\n"
-            "Выбери оценку от 1 до 5:",
-            reply_markup=rating_keyboard(deal_id)
-        )
-else:
-    notify_participants(deal_id, new_status)
-        bot.send_message(
-            deal["user_a"],
-            f"🏁 Сделка №{deal_id} завершена!\n"
-            "Менеджер отметил передачу обоих NFT."
-        )
-        bot.send_message(
-            deal["user_b"],
-            f"🏁 Сделка №{deal_id} завершена!\n"
-            "Менеджер отметил передачу обоих NFT."
-        )
+        for uid, partner in [
+            (deal["user_a"], deal["user_b"]),
+            (deal["user_b"], deal["user_a"])
+        ]:
+            bot.send_message(
+                uid,
+                f"🏁 Сделка №{deal_id} завершена!\n\n"
+                f"⭐ Оцени второго участника: {user_name(partner)}",
+                reply_markup=rating_keyboard(deal_id)
+            )
     else:
         notify_participants(
             updated,
             f"🔔 Сделка №{deal_id}\nНовый статус: {new_status}"
+        )
+    
         )
 
     try:
@@ -739,10 +727,6 @@ def profile(message):
 
 
 # ---------------- RUN ----------------
-
-print("GiftSwap запущен")
-bot.infinity_polling(skip_pending=True)
-
 @bot.message_handler(commands=["info"])
 def info(message):
     bot.send_message(
@@ -912,3 +896,5 @@ def statistics(message):
         f"📝 Всего оценок: {rating_data['n']}\n\n"
         "Менеджер: @dezawo"
     )
+print("GiftSwap запущен")
+bot.infinity_polling(skip_pending=True)
