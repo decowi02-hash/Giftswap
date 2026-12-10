@@ -625,6 +625,19 @@ def manager_action(call):
     bot.answer_callback_query(call.id, "Статус обновлён.")
 
     if new_status == "Сделка завершена":
+    for uid, partner in [
+        (deal["user_a"], deal["user_b"]),
+        (deal["user_b"], deal["user_a"])
+    ]:
+        bot.send_message(
+            uid,
+            f"🏁 Сделка №{deal_id} завершена!\n\n"
+            f"⭐ Оцени второго участника: {user_name(partner)}\n\n"
+            "Выбери оценку от 1 до 5:",
+            reply_markup=rating_keyboard(deal_id)
+        )
+else:
+    notify_participants(deal_id, new_status)
         bot.send_message(
             deal["user_a"],
             f"🏁 Сделка №{deal_id} завершена!\n"
@@ -729,3 +742,173 @@ def profile(message):
 
 print("GiftSwap запущен")
 bot.infinity_polling(skip_pending=True)
+
+@bot.message_handler(commands=["info"])
+def info(message):
+    bot.send_message(
+        message.chat.id,
+        "🎁 GiftSwap — обмен NFT-подарками!\n\n"
+        "🔍 Ищи подарки и предлагай обмен.\n"
+        "🤝 Все сделки проходят через менеджера @dezawo.\n"
+        "⭐ Комиссия — 25 Stars с каждого участника.\n\n"
+        "⚠️ Передавайте NFT только проверенному менеджеру "
+        "@dezawo в рамках подтверждённой сделки. "
+        "Не отправляйте подарки посторонним лицам."
+    )
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS ratings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deal_id INTEGER NOT NULL,
+    from_user INTEGER NOT NULL,
+    to_user INTEGER NOT NULL,
+    stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
+    created_at TEXT NOT NULL,
+    UNIQUE(deal_id, from_user)
+)
+""")
+
+db.execute("""
+INSERT OR IGNORE INTO settings(key, value)
+VALUES('started_at', ?)
+""", (str(int(__import__("time").time())),))
+
+db.commit()
+
+def rating_keyboard(deal_id):
+    markup = types.InlineKeyboardMarkup()
+    buttons = []
+
+    for stars in range(1, 6):
+        buttons.append(types.InlineKeyboardButton(
+            "⭐" * stars,
+            callback_data=f"rate_{deal_id}_{stars}"
+        ))
+
+    markup.row(*buttons)
+    return markup
+
+
+@bot.callback_query_handler(
+    func=lambda c: c.data.startswith("rate_")
+)
+def rate_deal(call):
+    _, deal_id, stars = call.data.split("_")
+    deal_id = int(deal_id)
+    stars = int(stars)
+
+    if stars < 1 or stars > 5:
+        bot.answer_callback_query(call.id, "Недопустимая оценка.")
+        return
+
+    deal = get_deal(deal_id)
+
+    if not deal or deal["status"] != "Сделка завершена":
+        bot.answer_callback_query(
+            call.id, "Оценить можно только завершённую сделку."
+        )
+        return
+
+    if call.from_user.id == deal["user_a"]:
+        recipient = deal["user_b"]
+    elif call.from_user.id == deal["user_b"]:
+        recipient = deal["user_a"]
+    else:
+        bot.answer_callback_query(
+            call.id, "Ты не участник этой сделки."
+        )
+        return
+
+    try:
+        db.execute("""
+            INSERT INTO ratings(
+                deal_id, from_user, to_user, stars, created_at
+            )
+            VALUES(?, ?, ?, ?, ?)
+        """, (
+            deal_id,
+            call.from_user.id,
+            recipient,
+            stars,
+            __import__("datetime").datetime.now().isoformat()
+        ))
+        db.commit()
+    except sqlite3.IntegrityError:
+        bot.answer_callback_query(
+            call.id, "Ты уже оценил этого участника."
+        )
+        return
+
+    bot.answer_callback_query(call.id, "Спасибо за оценку!")
+    try:
+        bot.edit_message_text(
+            f"✅ Твоя оценка: {'⭐' * stars}\nСпасибо за отзыв!",
+            call.message.chat.id,
+            call.message.message_id
+        )
+    except Exception:
+        pass
+
+    try:
+        bot.send_message(
+            recipient,
+            f"⭐ Участник сделки №{deal_id} оставил тебе оценку: "
+            f"{'⭐' * stars}"
+        )
+    except Exception:
+        pass
+
+@bot.message_handler(commands=["stats"])
+def statistics(message):
+    total = db.execute(
+        "SELECT COUNT(*) AS n FROM deals"
+    ).fetchone()["n"]
+
+    completed = db.execute("""
+        SELECT COUNT(*) AS n FROM deals
+        WHERE status='Сделка завершена'
+    """).fetchone()["n"]
+
+    participants = db.execute("""
+        SELECT COUNT(*) AS n FROM (
+            SELECT user_a AS uid FROM deals
+            UNION
+            SELECT user_b AS uid FROM deals
+            UNION
+            SELECT owner AS uid FROM gifts
+        )
+    """).fetchone()["n"]
+
+    rating_data = db.execute("""
+        SELECT COUNT(*) AS n, AVG(stars) AS avg
+        FROM ratings
+    """).fetchone()
+
+    started = db.execute(
+        "SELECT value FROM settings WHERE key='started_at'"
+    ).fetchone()
+
+    start_timestamp = int(started["value"])
+    seconds = max(0, int(__import__("time").time()) - start_timestamp)
+
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
+    minutes = (seconds % 3600) // 60
+
+    average = (
+        f"{rating_data['avg']:.2f} / 5"
+        if rating_data["avg"] is not None
+        else "Пока нет оценок"
+    )
+
+    bot.send_message(
+        message.chat.id,
+        "📊 СТАТИСТИКА GIFTSWAP\n\n"
+        f"⏳ Время работы: {days} дн. {hours} ч. {minutes} мин.\n"
+        f"🤝 Всего сделок: {total}\n"
+        f"🏆 Успешных сделок: {completed}\n"
+        f"👥 Участников: {participants}\n"
+        f"⭐ Средняя оценка: {average}\n"
+        f"📝 Всего оценок: {rating_data['n']}\n\n"
+        "Менеджер: @dezawo"
+    )
