@@ -639,9 +639,6 @@ def manager_action(call):
             updated,
             f"🔔 Сделка №{deal_id}\nНовый статус: {new_status}"
         )
-    
-        )
-
     try:
         bot.edit_message_text(
             manager_deal_message(updated),
