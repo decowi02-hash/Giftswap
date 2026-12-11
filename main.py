@@ -1,4 +1,3 @@
-
 import os
 import sqlite3
 from urllib.parse import urlparse
@@ -206,7 +205,7 @@ def start(message):
         message.chat.id,
         "Добро пожаловать в GiftSwap! 🎁\n\n"
         "Здесь можно предлагать обмен NFT-подарками.\n"
-        "Каждая сделка проходит через менеджера @dezawo.\n"
+        f"Каждая сделка проходит через менеджера @{MANAGER_USERNAME}.\n"
         "Для добавления NFT обязательно нужна ссылка.",
         reply_markup=main_menu()
     )
@@ -504,12 +503,12 @@ def accept_deal(call):
     bot.send_message(
         deal["user_a"],
         f"✅ Обмен №{deal_id} принят!\n"
-        "Теперь ожидается передача первого NFT менеджеру @dezawo."
+        f"Теперь ожидается передача первого NFT менеджеру @{MANAGER_USERNAME}."
     )
     bot.send_message(
         deal["user_b"],
         f"✅ Обмен №{deal_id} принят!\n"
-        "Теперь ожидается передача первого NFT менеджеру @dezawo."
+        f"Теперь ожидается передача первого NFT менеджеру @{MANAGER_USERNAME}."
     )
 
     bot.send_message(
@@ -723,19 +722,20 @@ def profile(message):
     )
 
 
-# ---------------- RUN ----------------
+# ---------------- INFO ----------------
 @bot.message_handler(commands=["info"])
 def info(message):
     bot.send_message(
         message.chat.id,
         "🎁 GiftSwap — обмен NFT-подарками!\n\n"
         "🔍 Ищи подарки и предлагай обмен.\n"
-        "🤝 Все сделки проходят через менеджера @dezawo.\n"
-        "⭐ Комиссия — 25 Stars с каждого участника.\n\n"
-        "⚠️ Передавайте NFT только проверенному менеджеру "
-        "@dezawo в рамках подтверждённой сделки. "
+        f"🤝 Все сделки проходят через менеджера @{MANAGER_USERNAME}.\n"
+        "⭐ Комиссия — 50 Stars с каждого участника.\n\n"
+        f"⚠️ Передавайте NFT только проверенному менеджеру "
+        f"@{MANAGER_USERNAME} в рамках подтверждённой сделки. "
         "Не отправляйте подарки посторонним лицам."
     )
+
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS ratings (
@@ -755,6 +755,7 @@ VALUES('started_at', ?)
 """, (str(int(__import__("time").time())),))
 
 db.commit()
+
 
 def rating_keyboard(deal_id):
     markup = types.InlineKeyboardMarkup()
@@ -839,6 +840,7 @@ def rate_deal(call):
     except Exception:
         pass
 
+
 @bot.message_handler(commands=["stats"])
 def statistics(message):
     total = db.execute(
@@ -891,7 +893,9 @@ def statistics(message):
         f"👥 Участников: {participants}\n"
         f"⭐ Средняя оценка: {average}\n"
         f"📝 Всего оценок: {rating_data['n']}\n\n"
-        "Менеджер: @dezawo"
+        f"Менеджер: @{MANAGER_USERNAME}"
     )
+
+
 print("GiftSwap запущен")
 bot.infinity_polling(skip_pending=True)
