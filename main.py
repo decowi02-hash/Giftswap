@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 from urllib.parse import urlparse
 
 import telebot
@@ -13,6 +14,7 @@ if not TOKEN:
 
 MANAGER_USERNAME = "manager_giftswap"
 DB_FILE = "giftswap.db"
+COMMISSION_STARS = 50  # комиссия с каждого участника
 
 bot = telebot.TeleBot(TOKEN)
 
@@ -39,9 +41,18 @@ CREATE TABLE IF NOT EXISTS deals (
     gift_b INTEGER NOT NULL,
     user_a INTEGER NOT NULL,
     user_b INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'Ожидает принятия'
+    status TEXT NOT NULL DEFAULT 'Ожидает принятия',
+    paid_a INTEGER NOT NULL DEFAULT 0,
+    paid_b INTEGER NOT NULL DEFAULT 0
 )
 """)
+
+# миграция на случай старой БД
+for col in ("paid_a", "paid_b"):
+    try:
+        db.execute(f"ALTER TABLE deals ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS settings (
@@ -49,6 +60,23 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 )
 """)
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS ratings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deal_id INTEGER NOT NULL,
+    from_user INTEGER NOT NULL,
+    to_user INTEGER NOT NULL,
+    stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
+    created_at TEXT NOT NULL,
+    UNIQUE(deal_id, from_user)
+)
+""")
+
+db.execute("""
+INSERT OR IGNORE INTO settings(key, value)
+VALUES('started_at', ?)
+""", (str(int(time.time())),))
 
 db.commit()
 
@@ -70,15 +98,13 @@ def save_manager(user_id):
 
 def get_deal(deal_id):
     return db.execute(
-        "SELECT * FROM deals WHERE id=?",
-        (deal_id,)
+        "SELECT * FROM deals WHERE id=?", (deal_id,)
     ).fetchone()
 
 
 def get_gift(gift_id):
     return db.execute(
-        "SELECT * FROM gifts WHERE id=?",
-        (gift_id,)
+        "SELECT * FROM gifts WHERE id=?", (gift_id,)
     ).fetchone()
 
 
@@ -101,10 +127,6 @@ def main_menu():
     return markup
 
 
-def status_text(deal):
-    return deal["status"]
-
-
 def user_name(user_id):
     try:
         user = bot.get_chat(user_id)
@@ -113,6 +135,137 @@ def user_name(user_id):
         return user.first_name or str(user_id)
     except Exception:
         return str(user_id)
+
+
+# ---------------- COMMISSION PAYMENTS ----------------
+
+def send_commission_invoice(user_id, deal_id):
+    """Отправляет счёт на оплату комиссии в Stars (XTR) напрямую менеджеру."""
+    prices = [types.LabeledPrice(
+        label=f"Комиссия GiftSwap (сделка №{deal_id})",
+        amount=COMMISSION_STARS  # для XTR amount = кол-во звёзд
+    )]
+    bot.send_invoice(
+        chat_id=user_id,
+        title=f"Комиссия GiftSwap №{deal_id}",
+        description=(
+            f"Оплата комиссии за сделку №{deal_id}. "
+            f"{COMMISSION_STARS} Stars зачисляются менеджеру."
+        ),
+        invoice_payload=f"commission_{deal_id}",
+        provider_token="",          # для XTR не нужен
+        currency="XTR",             # Telegram Stars
+        prices=prices,
+        start_parameter=f"deal_{deal_id}"
+    )
+
+
+@bot.pre_checkout_query_handler(func=lambda q: True)
+def pre_checkout(query):
+    payload = query.invoice_payload or ""
+    if not payload.startswith("commission_"):
+        bot.answer_pre_checkout_query(
+            query.id, ok=False,
+            error_message="Неизвестный платёж."
+        )
+        return
+
+    deal_id = int(payload.split("_")[1])
+    deal = get_deal(deal_id)
+
+    if not deal:
+        bot.answer_pre_checkout_query(
+            query.id, ok=False,
+            error_message="Сделка не найдена."
+        )
+        return
+
+    if query.from_user.id not in (deal["user_a"], deal["user_b"]):
+        bot.answer_pre_checkout_query(
+            query.id, ok=False,
+            error_message="Ты не участник этой сделки."
+        )
+        return
+
+    # уже оплатил?
+    if query.from_user.id == deal["user_a"] and deal["paid_a"]:
+        bot.answer_pre_checkout_query(
+            query.id, ok=False,
+            error_message="Ты уже оплатил комиссию."
+        )
+        return
+    if query.from_user.id == deal["user_b"] and deal["paid_b"]:
+        bot.answer_pre_checkout_query(
+            query.id, ok=False,
+            error_message="Ты уже оплатил комиссию."
+        )
+        return
+
+    bot.answer_pre_checkout_query(query.id, ok=True)
+
+
+@bot.message_handler(content_types=["successful_payment"])
+def on_payment(message):
+    payload = message.successful_payment.invoice_payload
+    if not payload.startswith("commission_"):
+        return
+
+    deal_id = int(payload.split("_")[1])
+    deal = get_deal(deal_id)
+    if not deal:
+        return
+
+    payer = message.from_user.id
+
+    if payer == deal["user_a"]:
+        db.execute(
+            "UPDATE deals SET paid_a=1 WHERE id=?", (deal_id,)
+        )
+    elif payer == deal["user_b"]:
+        db.execute(
+            "UPDATE deals SET paid_b=1 WHERE id=?", (deal_id,)
+        )
+    db.commit()
+
+    deal = get_deal(deal_id)
+
+    bot.send_message(
+        payer,
+        f"✅ Комиссия {COMMISSION_STARS} Stars по сделке №{deal_id} оплачена."
+    )
+
+    # уведомим второго участника
+    other = deal["user_b"] if payer == deal["user_a"] else deal["user_a"]
+    try:
+        bot.send_message(
+            other,
+            f"💫 Второй участник оплатил комиссию по сделке №{deal_id}. "
+            f"Не забудь оплатить свои {COMMISSION_STARS} Stars."
+        )
+    except Exception:
+        pass
+
+    # если оба оплатили — запускаем сделку у менеджера
+    if deal["paid_a"] and deal["paid_b"]:
+        mid = manager_id()
+        if mid:
+            updated = get_deal(deal_id)
+            bot.send_message(
+                mid,
+                "💰 Оба участника оплатили комиссию!\n\n"
+                + manager_deal_message(updated),
+                reply_markup=manager_keyboard(updated),
+                disable_web_page_preview=True
+            )
+        for uid in (deal["user_a"], deal["user_b"]):
+            try:
+                bot.send_message(
+                    uid,
+                    f"🎉 Оба участника оплатили комиссию по сделке №{deal_id}.\n"
+                    f"Ожидайте инструкций от менеджера @{MANAGER_USERNAME}."
+                )
+            except Exception:
+                pass
 
 
 # ---------------- MANAGER KEYBOARD ----------------
@@ -127,31 +280,26 @@ def manager_keyboard(deal):
             "▶️ Начать приём NFT",
             callback_data=f"mgr_{deal_id}_start"
         ))
-
     elif status == "Ожидается первый NFT":
         markup.add(types.InlineKeyboardButton(
             "📥 Подтвердить получение первого NFT",
             callback_data=f"mgr_{deal_id}_first"
         ))
-
     elif status == "Ожидается второй NFT":
         markup.add(types.InlineKeyboardButton(
             "📥 Подтвердить получение второго NFT",
             callback_data=f"mgr_{deal_id}_second"
         ))
-
     elif status == "Оба NFT получены менеджером":
         markup.add(types.InlineKeyboardButton(
             "📤 Подтвердить передачу первого NFT",
             callback_data=f"mgr_{deal_id}_sendfirst"
         ))
-
     elif status == "Первый NFT передан":
         markup.add(types.InlineKeyboardButton(
             "📤 Подтвердить передачу второго NFT",
             callback_data=f"mgr_{deal_id}_sendsecond"
         ))
-
     elif status == "Второй NFT передан":
         markup.add(types.InlineKeyboardButton(
             "🏁 Завершить сделку",
@@ -164,7 +312,10 @@ def manager_keyboard(deal):
 def manager_deal_message(deal):
     gift_a = get_gift(deal["gift_a"])
     gift_b = get_gift(deal["gift_b"])
-
+    paid = (
+        f"Оплата: A={'✅' if deal['paid_a'] else '❌'} "
+        f"B={'✅' if deal['paid_b'] else '❌'}"
+    )
     return (
         f"🤝 СДЕЛКА GIFTswap №{deal['id']}\n\n"
         f"Участник А: {user_name(deal['user_a'])}\n"
@@ -173,6 +324,7 @@ def manager_deal_message(deal):
         f"{gift_a['name']}\n{gift_a['nft_link']}\n\n"
         f"Второй NFT — от участника Б:\n"
         f"{gift_b['name']}\n{gift_b['nft_link']}\n\n"
+        f"{paid}\n"
         f"Статус: {deal['status']}"
     )
 
@@ -206,6 +358,7 @@ def start(message):
         "Добро пожаловать в GiftSwap! 🎁\n\n"
         "Здесь можно предлагать обмен NFT-подарками.\n"
         f"Каждая сделка проходит через менеджера @{MANAGER_USERNAME}.\n"
+        f"Комиссия — {COMMISSION_STARS} Stars с каждого участника.\n\n"
         "Для добавления NFT обязательно нужна ссылка.",
         reply_markup=main_menu()
     )
@@ -215,16 +368,12 @@ def start(message):
 
 @bot.message_handler(func=lambda m: m.text == "🎁 Добавить NFT")
 def add_gift(message):
-    msg = bot.send_message(
-        message.chat.id,
-        "Напиши название своего NFT:"
-    )
+    msg = bot.send_message(message.chat.id, "Напиши название своего NFT:")
     bot.register_next_step_handler(msg, gift_name)
 
 
 def gift_name(message):
     name = (message.text or "").strip()
-
     if not name or len(name) > 100:
         msg = bot.send_message(
             message.chat.id,
@@ -232,22 +381,14 @@ def gift_name(message):
         )
         bot.register_next_step_handler(msg, gift_name)
         return
-
-    msg = bot.send_message(
-        message.chat.id,
-        "Напиши описание NFT:"
-    )
-    bot.register_next_step_handler(
-        msg, lambda m: gift_description(m, name)
-    )
+    msg = bot.send_message(message.chat.id, "Напиши описание NFT:")
+    bot.register_next_step_handler(msg, lambda m: gift_description(m, name))
 
 
 def gift_description(message, name):
     description = (message.text or "").strip()
-
     msg = bot.send_message(
-        message.chat.id,
-        "Пришли обязательную HTTPS-ссылку на NFT:"
+        message.chat.id, "Пришли обязательную HTTPS-ссылку на NFT:"
     )
     bot.register_next_step_handler(
         msg, lambda m: gift_link(m, name, description)
@@ -256,32 +397,22 @@ def gift_description(message, name):
 
 def gift_link(message, name, description):
     link = (message.text or "").strip()
-
     if not valid_nft_link(link):
         msg = bot.send_message(
             message.chat.id,
-            "Ссылка должна начинаться с https://. "
-            "Отправь ссылку на NFT ещё раз:"
+            "Ссылка должна начинаться с https://. Отправь ссылку ещё раз:"
         )
         bot.register_next_step_handler(
             msg, lambda m: gift_link(m, name, description)
         )
         return
-
     db.execute("""
         INSERT INTO gifts(owner, name, description, nft_link, status)
         VALUES(?, ?, ?, ?, 'available')
-    """, (
-        message.from_user.id,
-        name,
-        description,
-        link
-    ))
+    """, (message.from_user.id, name, description, link))
     db.commit()
-
     bot.send_message(
-        message.chat.id,
-        "✅ NFT добавлен в GiftSwap!",
+        message.chat.id, "✅ NFT добавлен в GiftSwap!",
         reply_markup=main_menu()
     )
 
@@ -297,10 +428,7 @@ def search_gifts(message):
     """, (message.from_user.id,)).fetchall()
 
     if not gifts:
-        bot.send_message(
-            message.chat.id,
-            "Пока нет доступных NFT для обмена."
-        )
+        bot.send_message(message.chat.id, "Пока нет доступных NFT для обмена.")
         return
 
     for gift in gifts:
@@ -309,7 +437,6 @@ def search_gifts(message):
             "Предложить обмен",
             callback_data=f"choose_{gift['id']}"
         ))
-
         bot.send_message(
             message.chat.id,
             f"🎁 {gift['name']}\n"
@@ -322,9 +449,7 @@ def search_gifts(message):
 
 # ---------------- CHOOSE NFT ----------------
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("choose_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("choose_"))
 def choose_gift(call):
     wanted_id = int(call.data.split("_")[1])
     wanted = get_gift(wanted_id)
@@ -334,9 +459,7 @@ def choose_gift(call):
         or wanted["status"] != "available"
         or wanted["owner"] == call.from_user.id
     ):
-        bot.answer_callback_query(
-            call.id, "Этот NFT уже недоступен."
-        )
+        bot.answer_callback_query(call.id, "Этот NFT уже недоступен.")
         return
 
     own_gifts = db.execute("""
@@ -346,19 +469,16 @@ def choose_gift(call):
 
     if not own_gifts:
         bot.answer_callback_query(
-            call.id, "Сначала добавь свой NFT.",
-            show_alert=True
+            call.id, "Сначала добавь свой NFT.", show_alert=True
         )
         return
 
     markup = types.InlineKeyboardMarkup()
-
     for gift in own_gifts:
         markup.add(types.InlineKeyboardButton(
             gift["name"],
             callback_data=f"offer_{wanted_id}_{gift['id']}"
         ))
-
     bot.answer_callback_query(call.id)
     bot.send_message(
         call.message.chat.id,
@@ -369,9 +489,7 @@ def choose_gift(call):
 
 # ---------------- CREATE DEAL ----------------
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("offer_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("offer_"))
 def create_deal(call):
     _, wanted_id, offered_id = call.data.split("_")
     wanted_id = int(wanted_id)
@@ -387,9 +505,7 @@ def create_deal(call):
         or offered["owner"] != call.from_user.id
         or wanted["owner"] == call.from_user.id
     ):
-        bot.answer_callback_query(
-            call.id, "Один из NFT уже недоступен."
-        )
+        bot.answer_callback_query(call.id, "Один из NFT уже недоступен.")
         return
 
     if not valid_nft_link(wanted["nft_link"]) or not valid_nft_link(offered["nft_link"]):
@@ -402,24 +518,19 @@ def create_deal(call):
         INSERT INTO deals(gift_a, gift_b, user_a, user_b, status)
         VALUES(?, ?, ?, ?, 'Ожидает принятия')
     """, (
-        offered_id,
-        wanted_id,
-        call.from_user.id,
-        wanted["owner"]
+        offered_id, wanted_id,
+        call.from_user.id, wanted["owner"]
     ))
     db.commit()
-
     deal_id = cur.lastrowid
 
     markup = types.InlineKeyboardMarkup()
     markup.row(
         types.InlineKeyboardButton(
-            "✅ Принять обмен",
-            callback_data=f"accept_{deal_id}"
+            "✅ Принять обмен", callback_data=f"accept_{deal_id}"
         ),
         types.InlineKeyboardButton(
-            "❌ Отклонить",
-            callback_data=f"reject_{deal_id}"
+            "❌ Отклонить", callback_data=f"reject_{deal_id}"
         )
     )
 
@@ -431,26 +542,22 @@ def create_deal(call):
         f"NFT: {offered['nft_link']}\n\n"
         f"Хочет получить: {wanted['name']}\n"
         f"NFT: {wanted['nft_link']}\n\n"
+        f"Комиссия за сделку: {COMMISSION_STARS} Stars с каждого.\n"
         "Принять обмен?",
         reply_markup=markup,
         disable_web_page_preview=True
     )
 
-    bot.answer_callback_query(
-        call.id, "Предложение отправлено."
-    )
+    bot.answer_callback_query(call.id, "Предложение отправлено.")
     bot.send_message(
         call.message.chat.id,
-        f"Предложение №{deal_id} отправлено. "
-        "Ожидается принятие."
+        f"Предложение №{deal_id} отправлено. Ожидается принятие."
     )
 
 
 # ---------------- ACCEPT / REJECT ----------------
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("accept_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("accept_"))
 def accept_deal(call):
     deal_id = int(call.data.split("_")[1])
     deal = get_deal(deal_id)
@@ -460,34 +567,27 @@ def accept_deal(call):
         or deal["user_b"] != call.from_user.id
         or deal["status"] != "Ожидает принятия"
     ):
-        bot.answer_callback_query(
-            call.id, "Предложение недоступно."
-        )
+        bot.answer_callback_query(call.id, "Предложение недоступно.")
         return
 
     mid = manager_id()
     if not mid:
         bot.answer_callback_query(
-            call.id,
-            "Менеджер ещё не подключил бота.",
-            show_alert=True
+            call.id, "Менеджер ещё не подключил бота.", show_alert=True
         )
         return
 
     gift_a = get_gift(deal["gift_a"])
     gift_b = get_gift(deal["gift_b"])
-
     if (
         not gift_a or not gift_b
         or gift_a["status"] != "available"
         or gift_b["status"] != "available"
     ):
-        bot.answer_callback_query(
-            call.id, "Один из NFT уже недоступен."
-        )
+        bot.answer_callback_query(call.id, "Один из NFT уже недоступен.")
         return
 
-    # Reserve both gifts after acceptance
+    # Резервируем подарки и переводим в статус "Обмен принят"
     db.execute(
         "UPDATE gifts SET status='reserved' WHERE id IN (?, ?)",
         (deal["gift_a"], deal["gift_b"])
@@ -497,25 +597,26 @@ def accept_deal(call):
         (deal_id,)
     )
     db.commit()
-
     updated = get_deal(deal_id)
+
+    # Оба участника получают счёт на 50 Stars напрямую менеджеру
+    for uid in (deal["user_a"], deal["user_b"]):
+        try:
+            send_commission_invoice(uid, deal_id)
+        except Exception:
+            pass
 
     bot.send_message(
         deal["user_a"],
         f"✅ Обмен №{deal_id} принят!\n"
-        f"Теперь ожидается передача первого NFT менеджеру @{MANAGER_USERNAME}."
+        f"Оплати комиссию {COMMISSION_STARS} Stars (счёт выше) — "
+        f"после оплаты обоими участниками сделка начнётся."
     )
     bot.send_message(
         deal["user_b"],
         f"✅ Обмен №{deal_id} принят!\n"
-        f"Теперь ожидается передача первого NFT менеджеру @{MANAGER_USERNAME}."
-    )
-
-    bot.send_message(
-        mid,
-        manager_deal_message(updated),
-        reply_markup=manager_keyboard(updated),
-        disable_web_page_preview=True
+        f"Оплати комиссию {COMMISSION_STARS} Stars (счёт выше) — "
+        f"после оплаты обоими участниками сделка начнётся."
     )
 
     bot.answer_callback_query(call.id, "Обмен принят!")
@@ -529,9 +630,7 @@ def accept_deal(call):
         pass
 
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("reject_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("reject_"))
 def reject_deal(call):
     deal_id = int(call.data.split("_")[1])
     deal = get_deal(deal_id)
@@ -541,23 +640,17 @@ def reject_deal(call):
         or deal["user_b"] != call.from_user.id
         or deal["status"] != "Ожидает принятия"
     ):
-        bot.answer_callback_query(
-            call.id, "Предложение недоступно."
-        )
+        bot.answer_callback_query(call.id, "Предложение недоступно.")
         return
 
     db.execute(
-        "UPDATE deals SET status='Отклонено' WHERE id=?",
-        (deal_id,)
+        "UPDATE deals SET status='Отклонено' WHERE id=?", (deal_id,)
     )
     db.commit()
-
     bot.send_message(
-        deal["user_a"],
-        f"Предложение №{deal_id} отклонено."
+        deal["user_a"], f"Предложение №{deal_id} отклонено."
     )
     bot.answer_callback_query(call.id, "Предложение отклонено.")
-
     try:
         bot.edit_message_reply_markup(
             call.message.chat.id,
@@ -570,9 +663,7 @@ def reject_deal(call):
 
 # ---------------- MANAGER ACTIONS ----------------
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("mgr_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("mgr_"))
 def manager_action(call):
     if call.from_user.id != manager_id():
         bot.answer_callback_query(
@@ -585,9 +676,17 @@ def manager_action(call):
     _, deal_id, action = call.data.split("_")
     deal_id = int(deal_id)
     deal = get_deal(deal_id)
-
     if not deal:
         bot.answer_callback_query(call.id, "Сделка не найдена.")
+        return
+
+    # Страховка: приём NFT начинается только после оплаты обоими
+    if action == "start" and not (deal["paid_a"] and deal["paid_b"]):
+        bot.answer_callback_query(
+            call.id,
+            "Нельзя начать: комиссия оплачена не всеми участниками.",
+            show_alert=True
+        )
         return
 
     transitions = {
@@ -598,26 +697,19 @@ def manager_action(call):
         ("Первый NFT передан", "sendsecond"): "Второй NFT передан",
         ("Второй NFT передан", "finish"): "Сделка завершена"
     }
-
     new_status = transitions.get((deal["status"], action))
-
     if not new_status:
-        bot.answer_callback_query(
-            call.id, "Это действие сейчас недоступно."
-        )
+        bot.answer_callback_query(call.id, "Это действие сейчас недоступно.")
         return
 
     db.execute(
-        "UPDATE deals SET status=? WHERE id=?",
-        (new_status, deal_id)
+        "UPDATE deals SET status=? WHERE id=?", (new_status, deal_id)
     )
-
     if new_status == "Сделка завершена":
         db.execute(
             "UPDATE gifts SET status='exchanged' WHERE id IN (?, ?)",
             (deal["gift_a"], deal["gift_b"])
         )
-
     db.commit()
     updated = get_deal(deal_id)
 
@@ -658,10 +750,7 @@ def my_deals(message):
         SELECT * FROM deals
         WHERE user_a=? OR user_b=?
         ORDER BY id DESC
-    """, (
-        message.from_user.id,
-        message.from_user.id
-    )).fetchall()
+    """, (message.from_user.id, message.from_user.id)).fetchall()
 
     if not deals:
         bot.send_message(message.chat.id, "У тебя пока нет сделок.")
@@ -671,7 +760,10 @@ def my_deals(message):
         bot.send_message(
             message.chat.id,
             f"🤝 Сделка №{deal['id']}\n"
-            f"Статус: {status_text(deal)}"
+            f"Статус: {deal['status']}\n"
+            f"Оплата: "
+            f"A={'✅' if deal['paid_a'] else '❌'}, "
+            f"B={'✅' if deal['paid_b'] else '❌'}"
         )
 
 
@@ -680,10 +772,7 @@ def my_deals(message):
 @bot.message_handler(commands=["deals"])
 def manager_deals(message):
     if message.from_user.id != manager_id():
-        bot.send_message(
-            message.chat.id,
-            "Эта команда доступна только менеджеру."
-        )
+        bot.send_message(message.chat.id, "Эта команда доступна только менеджеру.")
         return
 
     deals = db.execute("""
@@ -718,11 +807,13 @@ def profile(message):
         message.chat.id,
         f"👤 Профиль GiftSwap\n\n"
         f"Доступных NFT: {count}\n"
-        f"Менеджер: @{MANAGER_USERNAME}"
+        f"Менеджер: @{MANAGER_USERNAME}\n"
+        f"Комиссия: {COMMISSION_STARS} Stars"
     )
 
 
 # ---------------- INFO ----------------
+
 @bot.message_handler(commands=["info"])
 def info(message):
     bot.send_message(
@@ -730,50 +821,28 @@ def info(message):
         "🎁 GiftSwap — обмен NFT-подарками!\n\n"
         "🔍 Ищи подарки и предлагай обмен.\n"
         f"🤝 Все сделки проходят через менеджера @{MANAGER_USERNAME}.\n"
-        "⭐ Комиссия — 50 Stars с каждого участника.\n\n"
+        f"⭐ Комиссия — {COMMISSION_STARS} Stars с каждого участника. "
+        "Оплата звёздами напрямую на аккаунт менеджера, без подарков.\n\n"
         f"⚠️ Передавайте NFT только проверенному менеджеру "
         f"@{MANAGER_USERNAME} в рамках подтверждённой сделки. "
         "Не отправляйте подарки посторонним лицам."
     )
 
 
-db.execute("""
-CREATE TABLE IF NOT EXISTS ratings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    deal_id INTEGER NOT NULL,
-    from_user INTEGER NOT NULL,
-    to_user INTEGER NOT NULL,
-    stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
-    created_at TEXT NOT NULL,
-    UNIQUE(deal_id, from_user)
-)
-""")
-
-db.execute("""
-INSERT OR IGNORE INTO settings(key, value)
-VALUES('started_at', ?)
-""", (str(int(__import__("time").time())),))
-
-db.commit()
-
+# ---------------- RATINGS ----------------
 
 def rating_keyboard(deal_id):
     markup = types.InlineKeyboardMarkup()
     buttons = []
-
     for stars in range(1, 6):
         buttons.append(types.InlineKeyboardButton(
-            "⭐" * stars,
-            callback_data=f"rate_{deal_id}_{stars}"
+            "⭐" * stars, callback_data=f"rate_{deal_id}_{stars}"
         ))
-
     markup.row(*buttons)
     return markup
 
 
-@bot.callback_query_handler(
-    func=lambda c: c.data.startswith("rate_")
-)
+@bot.callback_query_handler(func=lambda c: c.data.startswith("rate_"))
 def rate_deal(call):
     _, deal_id, stars = call.data.split("_")
     deal_id = int(deal_id)
@@ -784,7 +853,6 @@ def rate_deal(call):
         return
 
     deal = get_deal(deal_id)
-
     if not deal or deal["status"] != "Сделка завершена":
         bot.answer_callback_query(
             call.id, "Оценить можно только завершённую сделку."
@@ -796,22 +864,15 @@ def rate_deal(call):
     elif call.from_user.id == deal["user_b"]:
         recipient = deal["user_a"]
     else:
-        bot.answer_callback_query(
-            call.id, "Ты не участник этой сделки."
-        )
+        bot.answer_callback_query(call.id, "Ты не участник этой сделки.")
         return
 
     try:
         db.execute("""
-            INSERT INTO ratings(
-                deal_id, from_user, to_user, stars, created_at
-            )
+            INSERT INTO ratings(deal_id, from_user, to_user, stars, created_at)
             VALUES(?, ?, ?, ?, ?)
         """, (
-            deal_id,
-            call.from_user.id,
-            recipient,
-            stars,
+            deal_id, call.from_user.id, recipient, stars,
             __import__("datetime").datetime.now().isoformat()
         ))
         db.commit()
@@ -841,17 +902,15 @@ def rate_deal(call):
         pass
 
 
+# ---------------- STATS ----------------
+
 @bot.message_handler(commands=["stats"])
 def statistics(message):
-    total = db.execute(
-        "SELECT COUNT(*) AS n FROM deals"
-    ).fetchone()["n"]
-
+    total = db.execute("SELECT COUNT(*) AS n FROM deals").fetchone()["n"]
     completed = db.execute("""
         SELECT COUNT(*) AS n FROM deals
         WHERE status='Сделка завершена'
     """).fetchone()["n"]
-
     participants = db.execute("""
         SELECT COUNT(*) AS n FROM (
             SELECT user_a AS uid FROM deals
@@ -861,28 +920,25 @@ def statistics(message):
             SELECT owner AS uid FROM gifts
         )
     """).fetchone()["n"]
-
     rating_data = db.execute("""
-        SELECT COUNT(*) AS n, AVG(stars) AS avg
-        FROM ratings
+        SELECT COUNT(*) AS n, AVG(stars) AS avg FROM ratings
     """).fetchone()
 
     started = db.execute(
         "SELECT value FROM settings WHERE key='started_at'"
     ).fetchone()
-
     start_timestamp = int(started["value"])
-    seconds = max(0, int(__import__("time").time()) - start_timestamp)
-
+    seconds = max(0, int(time.time()) - start_timestamp)
     days = seconds // 86400
     hours = (seconds % 86400) // 3600
     minutes = (seconds % 3600) // 60
 
     average = (
         f"{rating_data['avg']:.2f} / 5"
-        if rating_data["avg"] is not None
-        else "Пока нет оценок"
+        if rating_data["avg"] is not None else "Пока нет оценок"
     )
+
+    revenue = completed * COMMISSION_STARS * 2
 
     bot.send_message(
         message.chat.id,
@@ -892,7 +948,9 @@ def statistics(message):
         f"🏆 Успешных сделок: {completed}\n"
         f"👥 Участников: {participants}\n"
         f"⭐ Средняя оценка: {average}\n"
-        f"📝 Всего оценок: {rating_data['n']}\n\n"
+        f"📝 Всего оценок: {rating_data['n']}\n"
+        f"💰 Комиссия: {COMMISSION_STARS} Stars ×2 с сделки\n"
+        f"💵 Собрано комиссий: ~{revenue} Stars\n\n"
         f"Менеджер: @{MANAGER_USERNAME}"
     )
 
