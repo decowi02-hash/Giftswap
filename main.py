@@ -345,7 +345,7 @@ def main_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     markup.row("🎁 Добавить NFT", "🔍 Найти NFT")
     markup.row("📨 Мои сделки", "👤 Мой профиль")
-    markup.row("🔗 Пригласить друга", "🏆 Топ рефереров")
+    markup.row("🔗 Пригласить друга", "🏆 Топ рефералов")
     markup.row("⭐ Избранное", "📜 История")
     return markup
 
@@ -1798,7 +1798,7 @@ def top_referrers(message):
         bot.send_message(message.chat.id, "Пока нет активных рефереров.")
         return
 
-    text = "🏆 ТОП-10 РЕФЕРЕРОВ GIFTSWAP\n\n"
+    text = "🏆 ТОП-10 РЕФЕРАЛОВ GIFTSWAP\n\n"
     for i, r in enumerate(rows, 1):
         medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
         text += (
