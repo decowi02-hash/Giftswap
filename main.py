@@ -68,7 +68,6 @@ CREATE TABLE IF NOT EXISTS ratings (
 )
 """)
 
-# users: verified-статус, реферер, счётчик успешных сделок
 db.execute("""
 CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY,
@@ -140,7 +139,6 @@ def user_commission(user_id):
 
     discount = 0
     if referrer:
-        # считаем приведённых, завершивших >=1 сделку
         invited = db.execute("""
             SELECT COUNT(*) AS n FROM users
             WHERE referrer=? AND completed_deals > 0
@@ -793,7 +791,6 @@ def manager_action(call):
             "UPDATE gifts SET status='exchanged' WHERE id IN (?, ?)",
             (deal["gift_a"], deal["gift_b"])
         )
-        # Начисляем статус «Проверенный» и счётчик сделок
         newly_verified = []
         for uid in (deal["user_a"], deal["user_b"]):
             ensure_user(uid)
@@ -925,6 +922,10 @@ def profile(message):
         else "🆕 Статус: Новый участник\n"
     )
     ref_link = referral_link(message.from_user.id)
+    invited = db.execute(
+        "SELECT COUNT(*) AS n FROM users WHERE referrer=? AND completed_deals > 0",
+        (message.from_user.id,)
+    ).fetchone()["n"]
 
     bot.send_message(
         message.chat.id,
@@ -933,10 +934,9 @@ def profile(message):
         f"🤝 Завершённых сделок: {row['completed_deals']}\n"
         f"📦 Доступных NFT: {available}\n"
         f"⭐ Твоя комиссия: {user_commission(message.from_user.id)} Stars\n"
-        f"👥 Приведено (сделки): "
-        f"{db.execute('SELECT COUNT(*) AS n FROM users WHERE referrer=? AND completed_deals > 0', (message.from_user.id,)).fetchone()['n']}\n\n"
+        f"👥 Приведено (сделки): {invited}\n\n"
         f"🔗 Твоя реферальная ссылка:\n{ref_link}\n\n"
-        f"За каждого приглашённого, завершившего сделку: −1 Star к комиссии.\n"
+        f"За каждого приглашённого, завершившего сделку: −{REFERRAL_DISCOUNT} Star к комиссии.\n"
         f"Менеджер: @{MANAGER_USERNAME}"
     )
 
@@ -1009,4 +1009,82 @@ def rate_deal(call):
         db.commit()
     except sqlite3.IntegrityError:
         bot.answer_callback_query(
-            call
+            call.id, "Ты уже оценил этого участника."
+        )
+        return
+
+    bot.answer_callback_query(call.id, "Спасибо за оценку!")
+    try:
+        bot.edit_message_text(
+            f"✅ Твоя оценка: {'⭐' * stars}\nСпасибо за отзыв!",
+            call.message.chat.id,
+            call.message.message_id
+        )
+    except Exception:
+        pass
+
+    try:
+        bot.send_message(
+            recipient,
+            f"⭐ Участник сделки №{deal_id} оставил тебе оценку: "
+            f"{'⭐' * stars}"
+        )
+    except Exception:
+        pass
+
+
+# ---------------- STATS ----------------
+
+@bot.message_handler(commands=["stats"])
+def statistics(message):
+    total = db.execute("SELECT COUNT(*) AS n FROM deals").fetchone()["n"]
+    completed = db.execute("""
+        SELECT COUNT(*) AS n FROM deals
+        WHERE status='Сделка завершена'
+    """).fetchone()["n"]
+    participants = db.execute("""
+        SELECT COUNT(*) AS n FROM (
+            SELECT user_a AS uid FROM deals
+            UNION
+            SELECT user_b AS uid FROM deals
+            UNION
+            SELECT owner AS uid FROM gifts
+        )
+    """).fetchone()["n"]
+    rating_data = db.execute("""
+        SELECT COUNT(*) AS n, AVG(stars) AS avg FROM ratings
+    """).fetchone()
+
+    started = db.execute(
+        "SELECT value FROM settings WHERE key='started_at'"
+    ).fetchone()
+    start_timestamp = int(started["value"])
+    seconds = max(0, int(time.time()) - start_timestamp)
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
+    minutes = (seconds % 3600) // 60
+
+    average = (
+        f"{rating_data['avg']:.2f} / 5"
+        if rating_data["avg"] is not None else "Пока нет оценок"
+    )
+
+    revenue = completed * BASE_COMMISSION * 2
+
+    bot.send_message(
+        message.chat.id,
+        "📊 СТАТИСТИКА GIFTSWAP\n\n"
+        f"⏳ Время работы: {days} дн. {hours} ч. {minutes} мин.\n"
+        f"🤝 Всего сделок: {total}\n"
+        f"🏆 Успешных сделок: {completed}\n"
+        f"👥 Участников: {participants}\n"
+        f"⭐ Средняя оценка: {average}\n"
+        f"📝 Всего оценок: {rating_data['n']}\n"
+        f"💰 Комиссия: от {MIN_COMMISSION} до {BASE_COMMISSION} Stars\n"
+        f"💵 Собрано комиссий: ~{revenue} Stars\n\n"
+        f"Менеджер: @{MANAGER_USERNAME}"
+    )
+
+
+print("GiftSwap запущен")
+bot.infinity_polling(skip_pending=True)
