@@ -16,7 +16,14 @@ if not TOKEN:
 
 MANAGER_USERNAME = "manager_giftswap"
 DB_FILE = "giftswap.db"
-BASE_COMMISSION = 25          # фиксированная комиссия подарком
+BASE_COMMISSION = 50
+MIN_COMMISSION = 25
+REFERRAL_DISCOUNT = 1
+REFERRAL_LEVELS = [
+    (5, 2),
+    (10, 5),
+    (25, 10),
+]
 MAX_ACTIVE_DEALS = 3
 SPEEDUP_PRICE = 10
 STREAK_FOR_FREE = 5
@@ -146,7 +153,6 @@ CREATE TABLE IF NOT EXISTS deal_feedback (
 )
 """)
 
-# миграции
 for col, ddl in [
     ("paid_a", "ALTER TABLE deals ADD COLUMN paid_a INTEGER NOT NULL DEFAULT 0"),
     ("paid_b", "ALTER TABLE deals ADD COLUMN paid_b INTEGER NOT NULL DEFAULT 0"),
@@ -240,9 +246,29 @@ def user_commission(user_id):
     row = db.execute(
         "SELECT * FROM users WHERE user_id=?", (user_id,)
     ).fetchone()
+
     if row["free_deal_available"]:
         return 0
-    return BASE_COMMISSION
+
+    referrer = row["referrer"]
+    discount = 0
+    if referrer:
+        invited = db.execute("""
+            SELECT COUNT(*) AS n FROM users
+            WHERE referrer=? AND completed_deals > 0
+        """, (referrer,)).fetchone()["n"]
+        discount += invited * REFERRAL_DISCOUNT
+        for threshold, bonus in REFERRAL_LEVELS:
+            if invited >= threshold:
+                discount += bonus
+
+    promo = db.execute(
+        "SELECT discount FROM user_promos WHERE user_id=?", (user_id,)
+    ).fetchone()
+    if promo:
+        discount += promo["discount"]
+
+    return max(BASE_COMMISSION - discount, MIN_COMMISSION)
 
 
 def referral_link(user_id):
@@ -337,11 +363,32 @@ def user_rating(user_id):
 # ---------------- COMMISSION VIA GIFT ----------------
 
 def commission_instructions(user_id, deal_id):
+    amount = user_commission(user_id)
+    if amount <= 0:
+        deal = get_deal(deal_id)
+        if user_id == deal["user_a"]:
+            db.execute(
+                "UPDATE deals SET paid_a=1, paid_a_charge='free' WHERE id=?",
+                (deal_id,)
+            )
+        else:
+            db.execute(
+                "UPDATE deals SET paid_b=1, paid_b_charge='free' WHERE id=?",
+                (deal_id,)
+            )
+        db.commit()
+        bot.send_message(
+            user_id,
+            f"🎁 Бесплатная сделка №{deal_id} активирована!"
+        )
+        _check_both_confirmed(deal_id)
+        return
+
     try:
         bot.send_message(
             user_id,
-            f"💸 Комиссия по сделке №{deal_id} — {BASE_COMMISSION} Stars.\n\n"
-            f"Передайте подарок на {BASE_COMMISSION} Stars менеджеру "
+            f"💸 Комиссия по сделке №{deal_id} — {amount} Stars.\n\n"
+            f"Передайте подарок на {amount} Stars менеджеру "
             f"@{MANAGER_USERNAME} (Telegram Gifts → Отправить подарок).\n\n"
             f"После отправки нажмите кнопку «✅ Я отправил подарок» — "
             f"менеджер проверит и подтвердит получение.\n\n"
@@ -403,7 +450,7 @@ def gift_sent(call):
             mid,
             f"🎁 Участник {user_name(call.from_user.id)} отметил отправку "
             f"подарка-комиссии по сделке №{deal_id}.\n\n"
-            f"Проверь получение подарка на {BASE_COMMISSION} Stars и подтверди.",
+            f"Проверь получение подарка и подтверди.",
             reply_markup=manager_commission_keyboard(updated),
             disable_web_page_preview=True
         )
@@ -452,10 +499,20 @@ def confirm_gift(call):
 
     deal = get_deal(deal_id)
     bot.answer_callback_query(call.id, "Подарок подтверждён.")
+    _check_both_confirmed(deal_id)
 
-    if (deal["paid_a_charge"] == "confirmed"
-            and deal["paid_b_charge"] == "confirmed"):
-        mid = manager_id()
+
+def _check_both_confirmed(deal_id):
+    deal = get_deal(deal_id)
+    if not deal:
+        return
+    a_ok = deal["paid_a_charge"] in ("confirmed", "free")
+    b_ok = deal["paid_b_charge"] in ("confirmed", "free")
+    if not (a_ok and b_ok):
+        return
+
+    mid = manager_id()
+    if mid:
         updated = get_deal(deal_id)
         bot.send_message(
             mid,
@@ -464,15 +521,15 @@ def confirm_gift(call):
             reply_markup=manager_keyboard(updated),
             disable_web_page_preview=True
         )
-        for uid in (deal["user_a"], deal["user_b"]):
-            try:
-                bot.send_message(
-                    uid,
-                    f"🎉 Комиссия по сделке №{deal_id} подтверждена обоими.\n"
-                    f"Ожидайте инструкций от менеджера @{MANAGER_USERNAME}."
-                )
-            except Exception:
-                pass
+    for uid in (deal["user_a"], deal["user_b"]):
+        try:
+            bot.send_message(
+                uid,
+                f"🎉 Комиссия по сделке №{deal_id} подтверждена обоими.\n"
+                f"Ожидайте инструкций от менеджера @{MANAGER_USERNAME}."
+            )
+        except Exception:
+            pass
 
 
 # ---------------- MANAGER KEYBOARD ----------------
@@ -600,8 +657,8 @@ def start(message):
         "Добро пожаловать в GiftSwap! 🎁\n\n"
         "Здесь можно предлагать обмен NFT-подарками.\n"
         f"Каждая сделка проходит через менеджера @{MANAGER_USERNAME}.\n"
-        f"Комиссия — {BASE_COMMISSION} Stars подарком менеджеру "
-        "с каждого участника.\n\n"
+        f"Комиссия — от {MIN_COMMISSION} до {BASE_COMMISSION} Stars "
+        "подарком менеджеру с каждого участника.\n\n"
         "Твоя комиссия сейчас: "
         f"⭐ {user_commission(message.from_user.id)} Stars.\n\n"
         "Для добавления NFT обязательно нужна ссылка.",
@@ -1078,14 +1135,14 @@ def accept_deal(call):
     bot.send_message(
         deal["user_a"],
         f"✅ Обмен №{deal_id} принят!\n"
-        f"Комиссия: {BASE_COMMISSION} Stars подарком менеджеру "
-        f"@{MANAGER_USERNAME}.\nИнструкция отправлена выше."
+        f"Комиссия: {user_commission(deal['user_a'])} Stars подарком "
+        f"менеджеру @{MANAGER_USERNAME}.\nИнструкция отправлена выше."
     )
     bot.send_message(
         deal["user_b"],
         f"✅ Обмен №{deal_id} принят!\n"
-        f"Комиссия: {BASE_COMMISSION} Stars подарком менеджеру "
-        f"@{MANAGER_USERNAME}.\nИнструкция отправлена выше."
+        f"Комиссия: {user_commission(deal['user_b'])} Stars подарком "
+        f"менеджеру @{MANAGER_USERNAME}.\nИнструкция отправлена выше."
     )
 
     bot.answer_callback_query(call.id, "Обмен принят!")
@@ -1308,8 +1365,8 @@ def manager_action(call):
         return
 
     if action == "start" and not (
-        deal["paid_a_charge"] == "confirmed"
-        and deal["paid_b_charge"] == "confirmed"
+        deal["paid_a_charge"] in ("confirmed", "free")
+        and deal["paid_b_charge"] in ("confirmed", "free")
     ):
         bot.answer_callback_query(
             call.id,
@@ -1391,12 +1448,14 @@ def manager_action(call):
                     (uid,)
                 ).fetchone()["completed_deals"]
                 if completed == 1:
+                    new_comm = user_commission(ref_id)
                     try:
                         bot.send_message(
                             ref_id,
                             f"🎉 Твой друг {user_name(uid)} "
                             f"завершил первую сделку!\n\n"
-                            "Приглашай ещё — программа лояльности растёт!"
+                            f"💸 Твоя комиссия снижена до {new_comm} Stars.\n"
+                            "Приглашай ещё — скидка растёт!"
                         )
                     except Exception:
                         pass
@@ -1525,6 +1584,16 @@ def profile(message):
         if row["verified"] else "🆕 Статус: Новый участник\n"
     )
     ref_link = referral_link(message.from_user.id)
+    invited = db.execute(
+        "SELECT COUNT(*) AS n FROM users WHERE referrer=? AND completed_deals > 0",
+        (message.from_user.id,)
+    ).fetchone()["n"]
+
+    next_level = "—"
+    for threshold, bonus in REFERRAL_LEVELS:
+        if invited < threshold:
+            next_level = f"до −{bonus} Stars: ещё {threshold - invited} друзей"
+            break
 
     free_line = (
         "🎁 Бесплатная сделка доступна!\n"
@@ -1540,7 +1609,9 @@ def profile(message):
         f"{free_line}"
         f"📦 Доступных NFT: {available}\n"
         f"🔄 Активных сделок: {active}/{MAX_ACTIVE_DEALS}\n"
-        f"⭐ Комиссия: {user_commission(message.from_user.id)} Stars\n\n"
+        f"⭐ Твоя комиссия: {user_commission(message.from_user.id)} Stars\n"
+        f"👥 Приведено (сделки): {invited}\n"
+        f"🎯 Следующий уровень: {next_level}\n\n"
         f"🔗 Твоя реферальная ссылка:\n{ref_link}\n\n"
         f"Менеджер: @{MANAGER_USERNAME}"
     )
@@ -1562,10 +1633,14 @@ def invite_friend(message):
         (uid,)
     ).fetchone()["n"]
 
+    current_commission = user_commission(uid)
+    discount = BASE_COMMISSION - current_commission
+    max_discount = BASE_COMMISSION - MIN_COMMISSION
+
     markup = types.InlineKeyboardMarkup()
     share_text = (
         "🎁 Обменивай NFT-подарки в GiftSwap!\n"
-        "Безопасно, через менеджера.\n"
+        f"Безопасно, через менеджера. Комиссия от {MIN_COMMISSION} Stars.\n"
         f"Залетай: {ref_link}"
     )
     share_url = (
@@ -1587,7 +1662,11 @@ def invite_friend(message):
         f"Твоя ссылка:\n`{ref_link}`\n\n"
         f"👥 Приглашено всего: {invited_total}\n"
         f"✅ Из них завершили сделку: {invited_active}\n\n"
-        f"Менеджер: @{MANAGER_USERNAME}",
+        f"💸 Твоя скидка: −{discount} Star "
+        f"(максимум −{max_discount})\n"
+        f"⭐ Текущая комиссия: {current_commission} Stars\n\n"
+        f"За каждого друга, завершившего первую сделку, "
+        f"ты получаешь −{REFERRAL_DISCOUNT} Star к комиссии.",
         reply_markup=markup,
         parse_mode="Markdown"
     )
@@ -1635,7 +1714,7 @@ def top_referrers(message):
 @bot.message_handler(func=lambda m: m.text == "🏆 Топ рефералов")
 def top_button(message):
     top_referrers(message)
-    # ---------------- PROMOS ----------------
+# ---------------- PROMOS ----------------
 
 @bot.message_handler(commands=["createpromo"])
 def create_promo(message):
@@ -2133,7 +2212,7 @@ def statistics(message):
         f"👥 Участников: {participants}\n"
         f"⭐ Средняя оценка: {average}\n"
         f"📝 Оценок: {rating_data['n']}\n"
-        f"💰 Комиссия: {BASE_COMMISSION} Stars (подарком)\n"
+        f"💰 Комиссия: от {MIN_COMMISSION} до {BASE_COMMISSION} (подарком)\n"
         f"💵 Собрано: ~{revenue} Stars\n\n"
         f"Менеджер: @{MANAGER_USERNAME}"
     )
@@ -2148,7 +2227,10 @@ def info(message):
         "🎁 GiftSwap — обмен NFT-подарками!\n\n"
         "🔍 Фильтры поиска, избранное, история.\n"
         f"🤝 Сделки через менеджера @{MANAGER_USERNAME}.\n"
-        f"⭐ Комиссия {BASE_COMMISSION} Stars подарком менеджеру.\n"
+        f"⭐ Комиссия {BASE_COMMISSION} Stars (мин. {MIN_COMMISSION}) "
+        "подарком менеджеру.\n"
+        f"💸 За друзей: −{REFERRAL_DISCOUNT} Star, "
+        "уровни 5/10/25 → до −10.\n"
         f"🏅 Первая сделка → статус «Проверенный».\n"
         f"🔥 {STREAK_FOR_FREE} сделок подряд → бесплатная.\n"
         f"⚡ Ускорение сделки: +{SPEEDUP_PRICE} Stars.\n"
@@ -2164,3 +2246,4 @@ print("GiftSwap запущен")
 threading.Thread(target=summary_scheduler, daemon=True).start()
 threading.Thread(target=reminder_scheduler, daemon=True).start()
 bot.infinity_polling(skip_pending=True)
+    
