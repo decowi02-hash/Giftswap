@@ -7,6 +7,7 @@ from urllib.parse import urlparse, quote
 
 import telebot
 from telebot import types
+from telebot.apihelper import ApiTelegramException
 
 # ---------------- CONFIG ----------------
 
@@ -29,29 +30,22 @@ SPEEDUP_PRICE = 10
 STREAK_FOR_FREE = 5
 REMIND_PENDING_HOURS = 24
 REMIND_PAID_HOURS = 1
+REQUIRED_CHANNEL = "@giftswap_news"
 
 bot = telebot.TeleBot(TOKEN)
 
-db = sqlite3.connect(DB_FILE, check_same_thread=False)
-db.row_factory = sqlite3.Row
-from telebot.apihelper import ApiTelegramException
-
-REQUIRED_CHANNEL = "@giftswap_news"
+# ---------------- SUBSCRIPTION CHECK ----------------
 
 def check_subscription(user_id):
-    """Возвращает True, если пользователь подписан на канал."""
     try:
         member = bot.get_chat_member(REQUIRED_CHANNEL, user_id)
-        # Валидные статусы: member (подписан), administrator, creator
         if member.status in ("member", "administrator", "creator"):
             return True
         return False
     except ApiTelegramException:
-        # Если пользователь не найден или другая ошибка — считаем, что не подписан
         return False
 
 def require_subscription(func):
-    """Декоратор: пускает дальше только подписанных."""
     def wrapper(message, *args, **kwargs):
         if not check_subscription(message.from_user.id):
             markup = types.InlineKeyboardMarkup()
@@ -71,6 +65,9 @@ def require_subscription(func):
     return wrapper
 
 # ---------------- DATABASE ----------------
+
+db = sqlite3.connect(DB_FILE, check_same_thread=False)
+db.row_factory = sqlite3.Row
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS gifts (
@@ -650,6 +647,7 @@ def rating_keyboard(deal_id):
     # ---------------- START ----------------
 
 @bot.message_handler(commands=["start"])
+@require_subscription
 def start(message):
     username = (message.from_user.username or "").lower()
 
@@ -1749,7 +1747,7 @@ def top_referrers(message):
 @bot.message_handler(func=lambda m: m.text == "🏆 Топ рефералов")
 def top_button(message):
     top_referrers(message)
-# ---------------- PROMOS ----------------
+    # ---------------- PROMOS ----------------
 
 @bot.message_handler(commands=["createpromo"])
 def create_promo(message):
